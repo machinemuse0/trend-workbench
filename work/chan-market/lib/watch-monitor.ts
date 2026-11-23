@@ -2,10 +2,23 @@ import type { Analysis, Instrument, Interval, MarketData } from './market-types'
 import { readMarketResponse } from './market-response.ts';
 import type { MarketForecast } from './forecast-types';
 import { analyze } from './chan.ts';
-import { availableForecastCandles, buildForecast, marketSnapshotCutoff } from './forecast.ts';
+import { availableForecastCandles, buildSnapshotForecast, marketSnapshotCutoff, type ForecastSnapshotEngine } from './forecast.ts';
 import { getFeedHealth, type FeedHealth } from './feed-health.ts';
 import { higherInterval } from './timeframe-context.ts';
 import { deriveHigherFromPrimary } from './higher-from-primary.ts';
+
+export function buildWatchForecast(snapshot:MarketData,asOf:number,receivedAtMs:number,engine?:ForecastSnapshotEngine) {
+  const {instrument,interval,source,adjustment}=snapshot;
+  const context={market:instrument.market,symbol:instrument.symbol,interval,source,adjustment};
+  const parentInterval=higherInterval(instrument.market,interval);
+  const derived=deriveHigherFromPrimary(snapshot);
+  const higher=derived?{interval:parentInterval,status:'ready' as const,data:derived}
+    :{interval:parentInterval,status:parentInterval?'error' as const:'none' as const};
+  const penMode='new';
+  const analysis=analyze(snapshot.candles,{penMode,skipCalibration:true,skipTradePlans:true,context:{...context,higher}});
+  const forecast=buildSnapshotForecast(snapshot.candles,analysis,{...context,asOf},{penMode,higher,receivedAt:receivedAtMs/1000},engine);
+  return {analysis,forecast};
+}
 
 export const MAX_WATCH_INSTRUMENTS=12;
 export const WATCH_POLL_MS=60000;
@@ -64,10 +77,7 @@ export function createWatchMonitor(options:WatchMonitorOptions) {
       const health=getFeedHealth(snapshot,{nowMs:at,lastSuccessAtMs:at});
       // Match the main chart's history depth. A complete same-source parent can
       // be derived without a second request; short or incomplete coverage stays unavailable.
-      const higher=higherInterval(instrument.market,interval);
-      const derived=deriveHigherFromPrimary(snapshot);
-      const analysis=analyze(snapshot.candles,{penMode:'new',skipCalibration:true,skipTradePlans:true,context:{...context,higher:derived?{interval:higher,status:'ready',data:derived}:{interval:higher,status:higher?'error':'none'}}});
-      const forecast=buildForecast(snapshot.candles,analysis,{...context,asOf});
+      const {analysis,forecast}=buildWatchForecast(snapshot,asOf,at);
       if(!active||epoch!==generation||controller.signal.aborted)return;
       lastGood.set(key,{data:snapshot,at});
       status({instrument,interval,state:'ready',health,price:snapshot.candles.at(-1)?.close,source:snapshot.source,checkedAtMs:at},epoch);

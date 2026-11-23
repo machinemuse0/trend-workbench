@@ -1,5 +1,7 @@
 import type { Candle, Interval, Market } from './market-types';
 import type { MarketRegime } from './market-regime';
+import type { ForecastAuditMeta, ForecastInputParityKey } from './forecast-input';
+import type { ForecastExecutionPolicy } from './forecast-execution';
 
 export interface ForecastContext {
   market:Market; symbol:string; interval:Interval; source:string; adjustment:string;
@@ -31,6 +33,7 @@ interface ForecastSideBase {side:'long'|'short';kind:ForecastKind;basis:Forecast
 export interface ReadyForecastSide extends ForecastSideBase {
   status:'ready'; id:string; zoneLow:number;zoneHigh:number;triggerPrice:number;invalidationPrice:number;
   targets:[ForecastTarget,ForecastTarget]; anchor:ForecastLevel;
+  preTriggerInvalidation?:number;
 }
 export interface InsufficientForecastSide extends ForecastSideBase {
   status:'insufficient'; id:null; zoneLow:null;zoneHigh:null;triggerPrice:null;invalidationPrice:null;
@@ -39,6 +42,9 @@ export interface InsufficientForecastSide extends ForecastSideBase {
 export type ForecastSide=ReadyForecastSide|InsufficientForecastSide;
 /** A fresh conditional outlook, with no position, fill or past-trigger state. */
 export interface MarketForecast {
+  executionPolicy?:ForecastExecutionPolicy;
+  parityKey?:ForecastInputParityKey;
+  auditMeta?:ForecastAuditMeta;
   /** Optional on saved legacy snapshots; new forecasts always supply these. */
   modelVersion?:string; parameterVersion?:string; analysisVersion?:string;
   regime?:MarketRegime; timeframeAssessment?:TimeframeAssessment;

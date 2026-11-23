@@ -222,3 +222,30 @@ test('short outcome costs use the lower entry edge and adverse slippage on both 
   const entry=97*(1-3/10000),exit=80*(1+3/10000),expected=((entry-exit)-(entry+exit)*5/10000)/entry*100;
   assert.ok(Math.abs(net.netMeanPct!-expected)<1e-10);
 });
+
+test('旧版与因果日志在同一 localStorage 中保留各自的观察基线',()=>{
+  const quote=candle(t+3600,104,100,104,false),initialData=data([initial,quote]);
+  const live={...forecast(),referencePrice:quote.close,referenceTime:quote.time,referenceClosed:false};
+  const legacy=recordForecast(emptyJournal(),initialData,live,t+3600);
+  assert.equal(legacy.records[0].executionPolicy,'v2-legacy');
+  const historic=structuredClone(legacy.records[0]);
+  historic.id='pre-policy';
+  delete historic.executionPolicy;
+  const causal={...live,modelVersion:'forecast-3.0-causal',executionPolicy:'v3-causal' as const};
+  const mixed=recordForecast({...legacy,records:[historic,...legacy.records]},initialData,causal,t+3600);
+  const saved=mixed.records[2];
+  assert.equal(saved.baselineBarTime,t);
+  assert.equal(saved.baselineClose,100);
+  assert.equal(saved.referencePrice,104);
+  assert.equal(saved.lastBarTime,t);
+  assert.equal(saved.lastClose,100);
+  let value='';
+  const storage={getItem:()=>value,setItem:(_key:string,body:string)=>{value=body;}};
+  assert.ok(writeForecastJournal(mixed,storage));
+  const restored=readForecastJournal(storage);
+  assert.deepEqual(restored,mixed);
+  const finished=candle(t+3600,102.5,100,104);
+  const advanced=advanceForecastJournal(restored,data([initial,finished]),t+7200);
+  assert.deepEqual(advanced.journal.records.map(r=>r.status),['watching','watching','condition-met']);
+  assert.equal(advanced.events.length,1);
+});

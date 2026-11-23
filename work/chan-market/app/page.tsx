@@ -12,9 +12,9 @@ import {translateAnalysis} from '@/lib/analysis-i18n';
 import {marketDisplayText,marketLoadErrorText,marketVenueSuffix,translateInstrumentName} from '@/lib/market-i18n';
 import TradeSetups from '@/components/trade-setups';
 import ConfluencePanel from '@/components/confluence-panel';
-import {createChartFeedController,type ChartSnapshot} from '@/lib/market-context-loader';
+import {buildChartForecast,createChartFeedController,type ChartSnapshot} from '@/lib/market-context-loader';
 import {higherInterval} from '@/lib/timeframe-context';
-import {availableForecastCandles,buildForecast,marketSnapshotCutoff} from '@/lib/forecast';
+import {availableForecastCandles,marketSnapshotCutoff} from '@/lib/forecast';
 import {getFeedHealth} from '@/lib/feed-health';
 import {useForecastJournal} from '@/hooks/use-forecast-journal';
 import type {WatchSnapshot} from '@/lib/watch-monitor';
@@ -152,7 +152,9 @@ function HomeContent(){
   const showBreakout=!imported&&supportsCenterBreakout(selected);
   const breakout=useMemo(()=>showBreakout&&data&&rawAnalysis
     ?findCenterBreakout(data,candles,rawAnalysis,strokeCenters.at(-1)):null,[showBreakout,data,candles,rawAnalysis,strokeCenters]);
-  const rawForecast=useMemo(()=>rawAnalysis&&data?buildForecast(candles,rawAnalysis,{market:data.instrument.market,symbol:data.instrument.symbol,interval:data.interval,source:data.source,adjustment:data.adjustment,...(live?{asOf:cutoff}:{})}):null,[rawAnalysis,data,candles,live,cutoff]);
+  const rawForecast=useMemo(()=>rawAnalysis&&analysisContext&&snapshot&&data?buildChartForecast(candles,rawAnalysis,
+    {data,higher:analysisContext.higher??snapshot.higher,receivedAt:snapshot.receivedAt},
+    {penMode,...(live?{asOf:cutoff}:{})}):null,[rawAnalysis,analysisContext,snapshot,data,candles,live,cutoff,penMode]);
   const health=useMemo(()=>getFeedHealth(data,{nowMs:healthClock,lastSuccessAtMs:feedSuccess?.key===selectionKey?feedSuccess.at:undefined,error}),[data,healthClock,feedSuccess,selectionKey,error]);
   const displayForecast=imported||replay!==null||health.allowSignals||health.state==='closed';
   useEffect(()=>{if(live&&data&&rawForecast&&journalReady&&!loading&&!['error','stale','unknown'].includes(health.state))observe(data,rawForecast,health.allowSignals);},[data,rawForecast,live,journalReady,loading,health.state,health.allowSignals,observe]);

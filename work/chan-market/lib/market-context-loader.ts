@@ -1,10 +1,22 @@
-import type {Interval,Market,MarketData} from './market-types';
+import type {Analysis,Candle,Interval,Market,MarketData} from './market-types';
+import {buildSnapshotForecast,type ForecastSnapshotEngine} from './forecast.ts';
 import {readMarketResponse} from './market-response.ts';
 import {higherInterval} from './timeframe-context.ts';
 import {compatibleMarketFeeds,deriveHigherFromPrimary} from './higher-from-primary.ts';
 
 export type HigherFeed = {interval:Interval|null;status:'ready'|'loading'|'error'|'none'|'imported';data?:MarketData};
 export interface ChartSnapshot {data:MarketData; higher:HigherFeed; receivedAt:number}
+export function buildChartForecast(
+  candles:Candle[],analysis:Analysis,snapshot:ChartSnapshot,
+  {penMode,asOf,engine}:{penMode:'new'|'old';asOf?:number;engine?:ForecastSnapshotEngine},
+) {
+  const {data,higher,receivedAt}=snapshot;
+  return buildSnapshotForecast(candles,analysis,{
+    market:data.instrument.market,symbol:data.instrument.symbol,interval:data.interval,source:data.source,
+    adjustment:data.adjustment,...(asOf===undefined?{}:{asOf}),
+  },{penMode,higher,receivedAt:receivedAt/1000},engine);
+}
+
 type Fetcher=(input:string,init:{signal:AbortSignal})=>Promise<Response>;
 export type MarketContextRequest = {
   market:Market;symbol:string;interval:Interval;signal:AbortSignal;

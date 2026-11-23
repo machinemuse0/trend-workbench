@@ -3,12 +3,17 @@ import type { MarketForecast, ReadyForecastSide } from './forecast-types.ts';
 import { candleAvailableAt, exchangeClock } from './timeframe-context.ts';
 import { captureForecastAudit, forecastVersionKey, validForecastAudit, type ForecastAudit } from './forecast-audit.ts';
 
+import { forecastExecutionBaseline, watchingInvalidationPrice, type ForecastExecutionPolicy } from './forecast-execution.ts';
+
 export type JournalEventType='condition-met'|'target1'|'target2'|'invalidated'|'expired'|'missed'|'ambiguous'|'data-gap';
 export interface ForecastEvent {id:string;type:JournalEventType;at:number;barTime:number;price:number}
 export interface ForecastRecord {
   id:string; key:string; market:MarketData['instrument']['market'];symbol:string;interval:MarketData['interval'];source:string;adjustment:string;
   createdAt:number;referencePrice:number;referenceTime:number;structureAsOf:number|null;
   outlook:ReadyForecastSide; lastBarTime:number;lastClose:number;barsObserved:number;
+  executionPolicy?:ForecastExecutionPolicy;
+  baselineBarTime?:number;
+  baselineClose?:number;
   status:'watching'|'condition-met'|'target2'|'invalidated'|'expired'|'missed'|'ambiguous'|'data-gap';
   events:ForecastEvent[];
   /** Missing only on records saved before versioned forecast snapshots. */
@@ -92,7 +97,9 @@ export function advanceForecastJournal(journal:ForecastJournal,data:MarketData,n
       if(forecastBarStart(b,data)<r.createdAt){r.lastBarTime=b.time;r.lastClose=b.close;continue;}
       const countBefore=r.events.length,at=candleAvailableAt(b,data.instrument.market,data.interval,data.source);
       const p=r.outlook,buy=p.side==='long';
-      const stop=buy?b.low<=p.invalidationPrice:b.high>=p.invalidationPrice;
+      const stopPrice=r.status==='watching'&&r.executionPolicy==='v3-causal'&&p.preTriggerInvalidation!==undefined
+        ?watchingInvalidationPrice(p,true):p.invalidationPrice;
+      const stop=buy?b.low<=stopPrice:b.high>=stopPrice;
       const t1=buy?b.high>=p.targets[0].price:b.low<=p.targets[0].price;
       const t2=buy?b.high>=p.targets[1].price:b.low<=p.targets[1].price;
       r.barsObserved++;
@@ -107,7 +114,7 @@ export function advanceForecastJournal(journal:ForecastJournal,data:MarketData,n
         const condition=p.triggerRule.startsWith('touch-then')?touched&&(buy?b.close>=p.triggerPrice:b.close<=p.triggerPrice):crossed;
         const inside=b.close>=p.zoneLow&&b.close<=p.zoneHigh;
         if(condition&&(stop||t1))append(r,'ambiguous',b,at,b.close);
-        else if(stop)append(r,'invalidated',b,at,p.invalidationPrice);
+        else if(stop)append(r,'invalidated',b,at,stopPrice);
         else if(condition&&!inside)append(r,'missed',b,at,b.close);
         else if(t1)append(r,'missed',b,at,b.close);
         else if(condition&&inside)append(r,'condition-met',b,at,b.close);
@@ -127,6 +134,8 @@ export function recordForecast(journal:ForecastJournal,data:MarketData,forecast:
   if(forecast.context.market!==data.instrument.market||forecast.context.symbol!==data.instrument.symbol||forecast.context.interval!==data.interval||forecast.context.source!==data.source||forecast.context.adjustment!==data.adjustment)return journal;
   if(forecast.status!=='ready'||forecast.mode!=='structure'||forecast.direction==='neutral'||forecast.referencePrice===null||forecast.referenceTime===null)return journal;
   const side=forecast[forecast.direction];if(side.status!=='ready')return journal;
+  const {executionPolicy,baselineBarTime,baselineClose}=forecastExecutionBaseline(forecast);
+  if(baselineBarTime===null||baselineClose===null)return journal;
   const key=forecastIdentity(data),id=`${key}:${forecast.lastClosedTime}:${side.side}:${forecastVersionKey(forecast)}`;
   if(journal.records.some(r=>r.id===id))return journal;
   const audit=captureForecastAudit(data,forecast);
@@ -134,7 +143,9 @@ export function recordForecast(journal:ForecastJournal,data:MarketData,forecast:
   // bar is skipped until the next bar, irrespective of its eventual extremes.
   const record:ForecastRecord={id,key,market:data.instrument.market,symbol:data.instrument.symbol,interval:data.interval,source:data.source,adjustment:data.adjustment,
     createdAt:now,referencePrice:forecast.referencePrice,referenceTime:forecast.referenceTime,structureAsOf:forecast.structureAsOf,
-    outlook:structuredClone(side),lastBarTime:forecast.referenceTime,lastClose:forecast.referencePrice,barsObserved:0,status:'watching',events:[],audit};
+    outlook:structuredClone(side),executionPolicy,lastBarTime:baselineBarTime,lastClose:baselineClose,
+    ...(executionPolicy==='v3-causal'?{baselineBarTime,baselineClose}:{}),
+    barsObserved:0,status:'watching',events:[],audit};
   const records=[...journal.records,record],extra=Math.max(0,records.length-MAX_RECORDS);
   return {version:1,records:records.slice(extra),trimmed:journal.trimmed+extra};
 }
@@ -176,11 +187,15 @@ const number=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v);
 function validRecord(v:unknown):v is ForecastRecord {
   if(!object(v)||!object(v.outlook)||!Array.isArray(v.outlook.targets)||v.outlook.targets.length!==2||!Array.isArray(v.events))return false;
   if(v.audit!==undefined&&!validForecastAudit(v.audit))return false;
+  if(v.executionPolicy!==undefined&&v.executionPolicy!=='v2-legacy'&&v.executionPolicy!=='v3-causal')return false;
+  if(v.executionPolicy==='v3-causal'&&(!number(v.baselineBarTime)||v.baselineBarTime<=0
+    ||!number(v.baselineClose)||v.baselineClose<=0))return false;
   if(!['id','key','symbol','source','adjustment'].every(k=>typeof v[k]==='string')||!['crypto','cn','us'].includes(String(v.market))||!['1m','5m','15m','30m','1h','4h','1d','1w','1M'].includes(String(v.interval)))return false;
   if(v.key!==[v.market,v.symbol,v.interval,v.source,v.adjustment].join('|'))return false;
   if(!['watching','condition-met','target2','invalidated','expired','missed','ambiguous','data-gap'].includes(String(v.status))||!['createdAt','referencePrice','referenceTime','lastBarTime','lastClose','barsObserved'].every(k=>number(v[k])&&(v[k] as number)>=0))return false;
   const p=v.outlook;if(!Array.isArray(p.targets)||p.status!=='ready'||!['long','short'].includes(String(p.side))||!['zoneLow','zoneHigh','triggerPrice','invalidationPrice'].every(k=>number(p[k])&&(p[k] as number)>0)||!p.targets.every(t=>object(t)&&number(t.price)&&t.price>0))return false;
   if(!['close-above','close-below','touch-then-close-above','touch-then-close-below'].includes(String(p.triggerRule)))return false;
+  if(p.preTriggerInvalidation!==undefined&&(!number(p.preTriggerInvalidation)||p.preTriggerInvalidation<=0))return false;
   const plan=p as unknown as ReadyForecastSide;
   if(!(plan.zoneLow<=plan.triggerPrice&&plan.triggerPrice<=plan.zoneHigh))return false;
   if(!(plan.side==='long'?plan.invalidationPrice<plan.zoneLow&&plan.zoneHigh<plan.targets[0].price&&plan.targets[0].price<plan.targets[1].price:plan.invalidationPrice>plan.zoneHigh&&plan.zoneLow>plan.targets[0].price&&plan.targets[0].price>plan.targets[1].price))return false;

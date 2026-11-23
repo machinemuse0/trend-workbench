@@ -92,22 +92,21 @@ function stale(lastAvailable: number, asOf: number, market: Market, interval: In
   return elapsedTradingMinutes(lastAvailable, asOf, market) > duration[interval] / 60 * 2;
 }
 
-/** The callback receives only eligible, completed historical higher bars.
- * Its Chan structure calculation stays in chan.ts; no higher price levels or
- * existing plan fields are spliced into the current timeframe. */
-export function evaluateHigherConfluence(context: ConfluenceContext, asOf: number, deriveDirection: (candles: Candle[]) => ConfluenceDirection): HigherConfluence {
+/** 为高周期研判与指纹返回同一段合资格的已收盘历史。 */
+export function readHigherSnapshot(context: ConfluenceContext, asOf: number): {summary:HigherConfluence;bars:Candle[]} {
   const expected = higherInterval(context.market, context.interval), supplied = context.higher;
   const base: HigherConfluence = { interval: expected, status: 'insufficient', direction: 'neutral', bars: 0, asOf: null };
-  if (supplied?.status === 'imported') return { ...base, status: 'imported' };
-  if (expected === null) return { ...base, status: 'none' };
-  if (!supplied) return base;
-  if (supplied.status !== 'ready') return { ...base, status: supplied.status };
+  const empty = (status:HigherConfluence['status'] = base.status) => ({summary:{...base,status},bars:[]});
+  if (supplied?.status === 'imported') return empty('imported');
+  if (expected === null) return empty('none');
+  if (!supplied) return empty();
+  if (supplied.status !== 'ready') return empty(supplied.status);
   const data = supplied.data;
-  if (!data || !context.symbol || !Number.isFinite(asOf) || asOf <= 0) return base;
-  if (supplied.interval !== expected || data.interval !== expected || data.instrument.market !== context.market || data.instrument.symbol.toUpperCase() !== context.symbol.toUpperCase()) return { ...base, status: 'mismatch' };
-  if (!context.source || !context.adjustment) return base;
+  if (!data || !context.symbol || !Number.isFinite(asOf) || asOf <= 0) return empty();
+  if (supplied.interval !== expected || data.interval !== expected || data.instrument.market !== context.market || data.instrument.symbol.toUpperCase() !== context.symbol.toUpperCase()) return empty('mismatch');
+  if (!context.source || !context.adjustment) return empty();
   const currentAdjustment = adjustmentKind(context.adjustment), higherAdjustment = adjustmentKind(data.adjustment);
-  if (provider(context.source) !== provider(data.source) || !currentAdjustment || !higherAdjustment || currentAdjustment !== higherAdjustment) return { ...base, status: 'mismatch' };
+  if (provider(context.source) !== provider(data.source) || !currentAdjustment || !higherAdjustment || currentAdjustment !== higherAdjustment) return empty('mismatch');
   // Validate order without sorting malformed data into apparently valid history.
   const capturedAt = Date.parse(data.asOf) / 1000;
   const eligible = eligibleHigherCandles(data, Math.min(asOf, capturedAt)), bars: Candle[] = [];
@@ -117,9 +116,17 @@ export function evaluateHigherConfluence(context: ConfluenceContext, asOf: numbe
   }
   const last = bars.at(-1), latest = last ? candleAvailableAt(last, context.market, expected, data.source) : null;
   const result = { ...base, bars: bars.length, asOf: latest };
-  if (bars.length < 35 || latest === null) return result;
-  if (stale(latest, asOf, context.market, expected)) return { ...result, status: 'stale' };
-  return { ...result, status: 'ready', direction: deriveDirection(bars) };
+  if (bars.length < 35 || latest === null) return {summary:result,bars};
+  const status=stale(latest, asOf, context.market, expected)?'stale':'ready';
+  return {summary:{...result,status},bars};
+}
+
+/** The callback receives only eligible, completed historical higher bars.
+ * Its Chan structure calculation stays in chan.ts; no higher price levels or
+ * existing plan fields are spliced into the current timeframe. */
+export function evaluateHigherConfluence(context: ConfluenceContext, asOf: number, deriveDirection: (candles: Candle[]) => ConfluenceDirection): HigherConfluence {
+  const {summary,bars}=readHigherSnapshot(context,asOf);
+  return summary.status==='ready'?{...summary,direction:deriveDirection(bars)}:summary;
 }
 
 export function assessConfluenceSide(side: 'long' | 'short', macd: MacdConfluence, volume: VolumeConfluence, higher: HigherConfluence): ConfluenceSide {

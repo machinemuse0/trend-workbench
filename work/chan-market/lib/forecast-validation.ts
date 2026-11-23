@@ -1,5 +1,7 @@
 import { analyze } from './chan.ts';
-import { buildForecast } from './forecast.ts';
+import { buildSnapshotForecast, type ForecastSnapshotEngine } from './forecast.ts';
+import { watchingInvalidationPrice } from './forecast-execution.ts';
+import { withPreTriggerInvalidation } from './forecast-two-stage.ts';
 import type { MarketForecast, ReadyForecastSide } from './forecast-types';
 import type { Candle, MarketData } from './market-types';
 import { candleAvailableAt, exchangeClock, higherInterval } from './timeframe-context.ts';
@@ -8,6 +10,7 @@ import { compatibleMarketFeeds, deriveHigherFromPrimary } from './higher-from-pr
 
 /** Offline research only. No orders, production state or live filter switches. */
 export const FORECAST_VALIDATION_VERSION='forecast-validation-1.0';
+export type ForecastValidationEngine='v2.1'|'v2.1-twostage';
 export interface ForecastValidationCosts {feeBps:number;slippageBps:number}
 export interface ForecastValidationInput {
   primary:MarketData;higher?:MarketData;label?:string;
@@ -29,6 +32,7 @@ export interface ForecastValidationOutcome {
   exitReason?:'stop'|'gap-stop'|'ambiguous-stop-first'|'target2';
   netReturnPct?:number;netR?:number;overlapsWith?:string;
   shadowAccepted:boolean;duplicateGeometry:boolean;reason:string;
+  dispute?:{barTime:number;availableAt:number;preStopped:boolean;target1:boolean;stopPrice:number;target1Price:number};
 }
 const DEFAULT_COSTS:ForecastValidationCosts={feeBps:5,slippageBps:3};
 const positive=(n:number)=>Number.isFinite(n)&&n>0;
@@ -83,10 +87,13 @@ export function freezeValidationForecast(forecast:MarketForecast,publicationInde
  * Publication and confirmation must be known before a bar's opening fill. Only
  * the immediate following opening is attempted; unavailable/out-of-band openings
  * are rejected, never replaced by a convenient later fill. */
-export function simulateFrozenForecast(observation:FrozenForecastObservation,data:MarketData,costs:ForecastValidationCosts=DEFAULT_COSTS,endIndex=data.candles.length-1):ForecastValidationOutcome {
+export function simulateFrozenForecast(observation:FrozenForecastObservation,data:MarketData,costs:ForecastValidationCosts=DEFAULT_COSTS,endIndex=data.candles.length-1,
+  {twoStage=false}:{twoStage?:boolean}={},
+):ForecastValidationOutcome {
   validateCosts(costs);
   const p=observation.forecast,buy=p.side==='long',sign=buy?1:-1,bars=data.candles;
   if(!geometry(p))throw new Error('Invalid frozen forecast geometry.');
+  const stopPrice=watchingInvalidationPrice(p,twoStage);
   if(!bars[observation.publicationIndex]||observation.publicationIndex>endIndex||observation.publishedAt<candleAvailableAt(bars[observation.publicationIndex],data.instrument.market,data.interval,data.source))throw new Error('Forecast published before its structural bar was available.');
   const base:ForecastValidationOutcome={id:observation.id,side:p.side,publishedAt:observation.publishedAt,status:'untriggered',shadowAccepted:observation.shadowAccepted,duplicateGeometry:observation.duplicateGeometry,reason:'Condition not confirmed before the window ended.'};
   let previousClose=observation.referencePrice,observed=0,triggerIndex=-1;
@@ -95,13 +102,17 @@ export function simulateFrozenForecast(observation:FrozenForecastObservation,dat
     if(hasGap(bars[i-1],b,data))return {...base,status:'data-gap',reason:'Unobserved bars prevent attributing a future condition to this forecast.'};
     if(forecastBarStart(b,data)<observation.publishedAt){previousClose=b.close;continue;}
     observed++;
-    const stopped=buy?b.low<=p.invalidationPrice:b.high>=p.invalidationPrice;
+    const stopped=buy?b.low<=stopPrice:b.high>=stopPrice;
     const target1=buy?b.high>=p.targets[0].price:b.low<=p.targets[0].price;
     const crossed=buy?previousClose<p.triggerPrice&&b.close>=p.triggerPrice:previousClose>p.triggerPrice&&b.close<=p.triggerPrice;
     const touched=buy?b.low<=p.zoneHigh:b.high>=p.zoneLow;
     const condition=p.triggerRule.startsWith('touch-then')?touched&&(buy?b.close>=p.triggerPrice:b.close<=p.triggerPrice):crossed;
     const inside=b.close>=p.zoneLow&&b.close<=p.zoneHigh;
-    if(condition&&(stopped||target1))return {...base,status:'ambiguous-confirmation',reason:'The confirmation bar also touched an invalidation/target; no entry order sequence is assumed.'};
+    if(condition&&(stopped||target1))return {...base,status:'ambiguous-confirmation',
+      ...(stopPrice!==p.invalidationPrice?{dispute:{barTime:b.time,
+        availableAt:candleAvailableAt(b,data.instrument.market,data.interval,data.source),
+        preStopped:stopped,target1,stopPrice,target1Price:p.targets[0].price}}:{}),
+      reason:'The confirmation bar also touched an invalidation/target; no entry order sequence is assumed.'};
     if(stopped)return {...base,status:'invalidated-before-entry',reason:'Invalidation was touched before an entry condition was confirmed.'};
     if(condition&&!inside||target1)return {...base,status:'missed-condition',reason:'The confirmation closed outside the frozen entry band or a target was reached before entry.'};
     if(condition&&inside){triggerIndex=i;break;}
@@ -166,10 +177,30 @@ export function summarizeForecastValidation(outcomes:readonly ForecastValidation
     sampleStatus:completed.length<minimumCompleted?'insufficient':'unvalidated',minimumCompleted,evidenceSufficient:false};
 }
 
+/** 从验证用的已收盘前缀重建发布快照。 */
+export function replayValidationForecast(
+  primary:MarketData,input:ForecastValidationInput,index:number,
+  {engine='v2.1',receivedAt}:{engine?:ForecastSnapshotEngine;receivedAt?:number}={},
+) {
+  const prefix=primary.candles.slice(0,index+1),asOf=candleAvailableAt(prefix.at(-1)!,primary.instrument.market,primary.interval,primary.source);
+  const snapshot={...primary,candles:prefix,asOf:new Date(asOf*1000).toISOString()};
+  const expected=higherInterval(primary.instrument.market,primary.interval);
+  const supplied=input.higher&&input.higher.interval===expected&&compatibleMarketFeeds(primary,input.higher)?input.higher:undefined;
+  const parent=supplied??deriveHigherFromPrimary(snapshot);
+  const higher=parent?{interval:parent.interval,status:'ready' as const,data:parent}
+    :{interval:expected,status:expected?'error' as const:'none' as const};
+  const context={market:primary.instrument.market,symbol:primary.instrument.symbol,interval:primary.interval,source:primary.source,adjustment:primary.adjustment};
+  const penMode=input.penMode??'new';
+  const analysis=analyze(prefix,{penMode,skipCalibration:true,skipTradePlans:true,context:{...context,higher}});
+  const forecast=buildSnapshotForecast(prefix,analysis,{...context,asOf},{penMode,higher,receivedAt,publishedAt:asOf},engine);
+  return {forecast,analysis,prefix};
+}
+
 /** Fixed rules and three chronological test blocks after an initial history
  * prefix. No tuning, optimization or random train/test mixing occurs here.
  * Outcomes are censored at each block boundary; no future block rescues a trade. */
-export function validateForecast(input:ForecastValidationInput) {
+export function validateForecast(input:ForecastValidationInput,engine:ForecastValidationEngine='v2.1') {
+  const twoStage=engine==='v2.1-twostage';
   const costs=input.costs??DEFAULT_COSTS;validateCosts(costs);
   const foldCount=input.folds??3,warmupFraction=input.warmupFraction??.4,minimumCompleted=input.minimumCompleted??30;
   if(!Number.isInteger(foldCount)||foldCount<2||foldCount>10||!Number.isFinite(warmupFraction)||warmupFraction<.25||warmupFraction>.75||!Number.isInteger(minimumCompleted)||minimumCompleted<30)throw new Error('Use 2–10 fixed folds, 25–75% warmup and at least 30 completed observations per sample check.');
@@ -180,28 +211,27 @@ export function validateForecast(input:ForecastValidationInput) {
     const observations:FrozenForecastObservation[]=[],seen=new Set<string>(),geometrySeen=new Set<string>();
     const coverage={snapshots:0,directional:0,neutral:0,unavailable:0,higherStatuses:{} as Record<string,number>,regimes:{} as Record<string,number>};
     for(let index=start;index<=end;index++) {
-      const prefix=candles.slice(0,index+1),asOf=candleAvailableAt(candles[index],primary.instrument.market,primary.interval,primary.source),snapshot={...primary,candles:prefix,asOf:new Date(asOf*1000).toISOString()};
-      const expected=higherInterval(primary.instrument.market,primary.interval);
-      const supplied=input.higher&&input.higher.interval===expected&&compatibleMarketFeeds(primary,input.higher)?input.higher:undefined;
-      const higher=supplied??deriveHigherFromPrimary(snapshot);
-      const context={market:primary.instrument.market,symbol:primary.instrument.symbol,interval:primary.interval,source:primary.source,adjustment:primary.adjustment};
-      const analysis=analyze(prefix,{penMode:input.penMode??'new',skipCalibration:true,skipTradePlans:true,context:{...context,higher:higher?{interval:higher.interval,status:'ready',data:higher}:{interval:expected,status:expected?'error':'none'}}});
-      const forecast=buildForecast(prefix,analysis,{...context,asOf});
+      const {forecast,analysis,prefix}=replayValidationForecast(primary,input,index);
       coverage.snapshots++;
       const state=analysis.confluence?.higher.status??'insufficient';coverage.higherStatuses[state]=(coverage.higherStatuses[state]??0)+1;
       const regime=forecast.regime?.status==='ready'?forecast.regime.state:'insufficient';coverage.regimes[regime]=(coverage.regimes[regime]??0)+1;
       if(forecast.status!=='ready')coverage.unavailable++;else if(forecast.direction==='neutral')coverage.neutral++;else coverage.directional++;
       const observation=freezeValidationForecast(forecast,index,number,analysis.ruleVersion);
       if(!observation||seen.has(observation.id))continue;
+      if(twoStage) {
+        const side=withPreTriggerInvalidation(observation.forecast,forecast,prefix);
+        if(!side)continue;
+        observation.forecast=side;
+      }
       seen.add(observation.id);
       const p=observation.forecast,key=JSON.stringify([p.side,p.kind,p.triggerRule,p.zoneLow,p.zoneHigh,p.triggerPrice,p.invalidationPrice,p.targets.map(t=>t.price)]);
       observation.duplicateGeometry=geometrySeen.has(key);geometrySeen.add(key);observations.push(observation);
     }
-    const candidates=observations.map(o=>simulateFrozenForecast(o,primary,costs,end));
+    const candidates=observations.map(o=>simulateFrozenForecast(o,primary,costs,end,{twoStage}));
     const base=enforceSinglePosition(candidates),filtered=enforceSinglePosition(candidates.filter(o=>o.shadowAccepted));
     return {number,startIndex:start,endIndex:end,startTime:candles[start].time,endTime:candles[end].time,coverage,
       baseline:summarizeForecastValidation(base,minimumCompleted),shadow:summarizeForecastValidation(filtered,minimumCompleted),
-      independentCandidates:summarizeForecastValidation(candidates,minimumCompleted),observations,baselineOutcomes:base,shadowOutcomes:filtered};
+      independentCandidates:summarizeForecastValidation(candidates,minimumCompleted),independentCandidateOutcomes:candidates,observations,baselineOutcomes:base,shadowOutcomes:filtered};
   }
   if(enough)for(let fold=0;fold<foldCount;fold++) {
     const start=warmup+Math.floor((candles.length-warmup)*fold/foldCount),end=warmup+Math.floor((candles.length-warmup)*(fold+1)/foldCount)-1;

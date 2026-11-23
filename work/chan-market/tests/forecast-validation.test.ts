@@ -151,3 +151,41 @@ test('short histories and small completed counts remain explicitly unvalidated',
   assert.throws(()=>validateForecast({primary:sample,minimumCompleted:2}),/at least 30/);
   assert.throws(()=>simulateFrozenForecast(observation(),data(normal()),{feeBps:-1,slippageBps:0}),/Costs/);
 });
+
+test('两段模拟多空对称，确认后恢复原止损并冻结同根歧义快照',()=>{
+  for(const sign of [1,-1]) {
+    const price=(n:number)=>sign===1?n:200-n;
+    const o=observation(sign===1), p=o.forecast;
+    const [low,high]=[price(100),price(102)].sort((a,b)=>a-b);
+    o.referencePrice=price(98);
+    o.forecast={...p,zoneLow:low,zoneHigh:high,triggerPrice:price(100),invalidationPrice:price(99),
+      preTriggerInvalidation:price(95),targets:[{...p.targets[0],price:price(106)},{...p.targets[1],price:price(110)}]};
+    const row=(i:number,open:number,high:number,low:number,close:number)=>{
+      const range=[price(low),price(high)].sort((a,b)=>a-b);
+      return bar(i,price(open),range[1],range[0],price(close));
+    };
+    const history=[row(0,98,99,96,98),row(1,98,99,97,98),row(2,98,102,97,101),
+      row(3,101,103,98,101)];
+    const legacy=simulateFrozenForecast(o,data(history));
+    assert.equal(legacy.status,'invalidated-before-entry');
+    const split=simulateFrozenForecast(o,data(history),undefined,undefined,{twoStage:true});
+    assert.equal(split.conditionIndex,2);
+    assert.equal(split.entryIndex,3);
+    assert.equal(split.exitReason,'stop');
+    const ambiguous=data([...history.slice(0,2),row(2,98,107,94,101)]);
+    const result=simulateFrozenForecast(o,ambiguous,undefined,undefined,{twoStage:true});
+    assert.equal(result.status,'ambiguous-confirmation');
+    assert.deepEqual(result.dispute,{barTime:start+7200,availableAt:start+10800,
+      preStopped:true,target1:true,stopPrice:price(95),target1Price:price(106)});
+  }
+});
+
+test('第 12 根可观察 K 线确认优先于到期',()=>{
+  const o=observation();
+  o.forecast.preTriggerInvalidation=85;
+  const pending=Array.from({length:12},(_,i)=>bar(i,99,100,97,99));
+  const confirms=data([...pending,bar(12,99,102,95,101),bar(13,101,122,100,110)]);
+  const expires=data([...pending,bar(12,99,100,97,99),bar(13,99,102,95,101)]);
+  assert.equal(simulateFrozenForecast(o,confirms,undefined,undefined,{twoStage:true}).conditionIndex,12);
+  assert.equal(simulateFrozenForecast(o,expires,undefined,undefined,{twoStage:true}).status,'expired');
+});
